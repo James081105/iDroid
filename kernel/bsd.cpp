@@ -1077,6 +1077,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (fl < 0) return Sys::fail(d::err(errno));
           return host(fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
         }
+        case 0x4004667au: {  // FIODTYPE
+          int fd = static_cast<int>(a[0]);
+          struct stat st;
+          if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
+          int dtype;
+          if (fd_is_disk(fd, &st) || S_ISBLK(st.st_mode)) dtype = 2;  // D_DISK
+          else if (S_ISCHR(st.st_mode)) dtype = 3;                    // D_TTY
+          else return Sys::fail(d::ENOTTY_);
+          if (!vm::range_in_guest(a[2], 4)) return Sys::fail(d::EFAULT_);
+          memcpy(gp<void>(a[2]), &dtype, 4);
+          return Sys::ok();
+        }
         case 0x4004667fu:  // FIONREAD
           return host(ioctl(static_cast<int>(a[0]), 0x541B, gp<void>(a[2])));
         case 0x20006601u:  // FIOCLEX
@@ -1307,6 +1319,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (!vm::range_in_guest(result, 4)) return Sys::fail(d::EFAULT_);
         memset(gp<uint8_t>(result), 0, 4);
         return Sys::ok();
+      }
+      if (policy && strcmp(policy, "EndpointSecurity") == 0 && call == 45) {
+        // es_get_process_is_ios_app: arg points to the pid to inspect.
+        if (!vm::range_in_guest(a[2], 4)) return Sys::fail(d::EFAULT_);
+        int32_t pid;
+        memcpy(&pid, gp<uint8_t>(a[2]), 4);
+        char path[256];
+        if (!proc::path_of(pid, path, sizeof path)) return Sys::fail(d::ESRCH_);
+        bool ios_app = strstr(path, ".app/") != nullptr || strstr(path, ".appex/") != nullptr;
+        return Sys::ok(ios_app ? 1 : 0);
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 4) {
         // sandbox_container_path_for_pid / _for_audit_token: {pid, pidversion, buffer, size,
