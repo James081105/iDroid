@@ -150,6 +150,10 @@ installed in iOS and shows on the last Home Screen page. `Installer.java` unpack
 Only apps whose code is not encrypted run: an App Store download is encrypted, a build of
 one's own is not.
 
+Guest Internet sockets and DNS use Android's network through the `idroid-dns` daemon.
+Listening sockets accept connections from this device only (loopback), so firmware services
+such as lockdown and remote pairing are not exposed on the Android device's Wi-Fi.
+
 iOS's log: `adb shell run-as dev.idroid.panel cat files/ikernel.log`.
 
 ## Development
