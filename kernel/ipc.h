@@ -41,6 +41,12 @@ int host_special_set(int which, uint32_t name);
 int registered_get(int task, int which, uint32_t* name);
 int registered_set(int task, int which, uint32_t name);
 
+uint32_t semaphore_create(int32_t value);
+uint64_t semaphore_destroy(uint32_t name);
+uint64_t semaphore_signal(uint32_t name, bool all);
+// timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
