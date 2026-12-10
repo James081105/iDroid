@@ -96,9 +96,19 @@ static int listener(void) {
   char buf[8];
   struct pollfd p = {s, POLLIN, 0};
   int bad = write(c, "ping", 4) != 4 || poll(&p, 1, 2000) != 1 || read(s, buf, sizeof buf) != 4 || memcmp(buf, "ping", 4);
+  // An accepted socket is already connected: registering afterwards must still report its
+  // disconnect, once, without a persistent knote re-arming on the hung-up socket.
+  enum { sock_filter = -13, disconnected = 0x1000 };
+  struct kevent64_s sock_ev = {.ident = s, .filter = sock_filter, .flags = EV_ADD, .fflags = disconnected};
+  if (kevent64(kq, &sock_ev, 1, NULL, 0, 0, NULL)) return 1;
+  close(c);
+  if (kevent64(kq, NULL, 0, &ev, 1, 0, &wait) != 1 || ev.filter != sock_filter || ev.fflags != disconnected ||
+      kevent64(kq, NULL, 0, &ev, 1, 0, &none) != 0) {
+    printf("TCP listen: disconnect event failed or repeated\n");
+    return 1;
+  }
   printf("TCP listen: %s\n", bad ? "failed" : "ok");
   close(s);
-  close(c);
   close(ls);
   close(kq);
   return bad;

@@ -44,6 +44,7 @@ Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
+void net_fd_dup(int from, int to);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
@@ -261,8 +262,11 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return host(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return host(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: case 67: {
+      Sys r = host(fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+      if (!r.err && r.v0 < 1024) net_fd_dup(fd, static_cast<int>(r.v0));
+      return r;
+    }
     case 1: return host(fcntl(fd, F_GETFD));
     case 2: return host(fcntl(fd, F_SETFD, static_cast<int>(arg)));
     case 3: {
@@ -981,7 +985,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return host(dup(static_cast<int>(a[0])));
+    case B_dup: {
+      Sys r = host(dup(static_cast<int>(a[0])));
+      if (!r.err && r.v0 < 1024) net_fd_dup(static_cast<int>(a[0]), static_cast<int>(r.v0));
+      return r;
+    }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]);
       if (to == kLogFd) return Sys::fail(d::EBADF_);
@@ -989,7 +997,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         kevent::fd_closed(to);
         net_fd_closed(to);
       }
-      return host(dup2(from, to));
+      Sys r = host(dup2(from, to));
+      if (!r.err && from != to && to >= 0 && to < 1024) net_fd_dup(from, to);
+      return r;
     }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);

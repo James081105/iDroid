@@ -243,6 +243,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
     return Sys::fail(d::err(ECONNABORTED));
   }
   set_inert_ctl(conn, false);
+  kevent::socket_connecting(conn);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
@@ -431,6 +432,7 @@ Sys necp_action(const uint64_t* a) {
 }  // namespace
 
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
+void net_fd_dup(int from, int to) { set_inert_ctl(to, is_inert_ctl(from)); }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network.

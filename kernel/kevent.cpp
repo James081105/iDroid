@@ -74,6 +74,7 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
+  bool sock_done;       // EVFILT_SOCK: disconnect was reported; this registration is terminal
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
@@ -298,18 +299,23 @@ void set_sock_connecting(int fd, bool v) {
   else g_sock_connecting[fd >> 6] &= ~bit;
 }
 
-bool is_sock_connecting(int fd) {
-  if (fd < 0) return false;
-  if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
+bool sock_peer_connected(int fd) {
   sockaddr_storage ss{};
   socklen_t len = sizeof ss;
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
+}
+
+bool is_sock_connecting(int fd) {
+  if (fd < 0) return false;
+  if (fd < kSockBits && (g_sock_connecting[fd >> 6] & (1ull << (fd & 63)))) return true;
+  return sock_peer_connected(fd);
 }
 
 uint32_t epoll_events(const Knote& k) {
   if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
   if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
   if (k.kev.filter == EVFILT_SOCK) {
+    if (k.sock_done) return 0;
     if (!k.sock_connected) return EPOLLOUT;
     return (k.kev.fflags & 0x1000) ? EPOLLRDHUP : 0;
   }
@@ -354,13 +360,15 @@ void* epoll_main(void*) {
           if (!k.sock_connected) {
             bool failed = (events & (EPOLLERR | EPOLLHUP)) != 0;
             k.fired = failed ? 0x1000 : 0x800;  // disconnected / connected
-            if (!failed) k.sock_connected = true;
+            if (failed) k.sock_done = true;
+            else k.sock_connected = true;
             if (!(k.kev.fflags & k.fired)) {
               if (!failed && (k.kev.fflags & 0x1000)) k.in_epoll = true;
               continue;
             }
           } else {
             k.fired = 0x1000;  // disconnected
+            k.sock_done = true;
             if (!(k.kev.fflags & k.fired)) continue;
           }
         } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
@@ -697,6 +705,7 @@ int apply(int kq, const Kev& c) {
         break;
       case EVFILT_SOCK:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        k.sock_connected = sock_peer_connected(static_cast<int>(c.ident));
         if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
         break;
       case EVFILT_USER:
@@ -753,9 +762,12 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_DISABLE) k.enabled = false;
   if (c.flags & EV_ENABLE) {
     k.enabled = true;
-    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
-        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
+    if (k.kev.filter == EVFILT_SOCK && !k.sock_done) {
+      if (sock_peer_connected(static_cast<int>(k.kev.ident))) k.sock_connected = true;
+      if (is_sock_connecting(static_cast<int>(k.kev.ident))) epoll_arm(i);
+    } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) {
       epoll_arm(i);
+    }
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
       temp_unlock();
@@ -794,6 +806,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_SOCK:
       out->fflags = k.fired;
       k.active = false;
+      if (k.fired & 0x1000) k.sock_done = true;
       break;
     case EVFILT_USER:
       if (k.kev.flags & EV_CLEAR) k.active = false;
@@ -802,12 +815,15 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
-      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
-        // A listening socket: the data is its queue's length in XNU, which Linux does not
-        // tell. One at least, or it would not be readable.
+      if (k.kev.filter == EVFILT_READ) {
         int listening = 0;
         socklen_t len = sizeof listening;
-        avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+        if (!getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening) {
+          // XNU reports a listening socket's pending queue length; Linux does not expose it.
+          avail = 1;
+        } else if (ioctl(fd, FIONREAD, &avail) != 0) {
+          avail = 0;
+        }
       }
       out->data = avail;
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
@@ -917,7 +933,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     // XNU (EV_DISPATCH2 + ONESHOT): disabled, dropped by the owner's EV_DELETE.
     k.enabled = false;
   } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
-             (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident)))) {
+             (k.kev.filter == EVFILT_SOCK && !k.sock_done &&
+              is_sock_connecting(static_cast<int>(k.kev.ident)))) {
     epoll_arm(i);
   }
   return true;
