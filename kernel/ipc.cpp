@@ -1826,44 +1826,6 @@ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
   }
 }
 
-int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
-  if (right >= 6) return 18;  // KERN_INVALID_VALUE
-  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return 16;  // KERN_INVALID_TASK
-  if (!name || name == kDead) {
-    if (right == 0 || right == 2) {  // XNU reports one ref for null/dead SEND and SEND_ONCE names
-      *refs = 1;
-      return 0;
-    }
-    return 15;  // KERN_INVALID_NAME
-  }
-
-  IpcHold h;
-  Entry* e = entry_in(task, name);
-  if (!e) return 15;  // KERN_INVALID_NAME
-
-  uint32_t type = 0;
-  if (e->send_urefs) type |= TYPE_SEND;
-  if (e->recv) type |= TYPE_RECEIVE;
-  if (e->sonce) type |= TYPE_SEND_ONCE;
-  if (e->pset) type |= TYPE_PORT_SET;
-  if (e->dead_urefs) type |= TYPE_DEAD_NAME;
-
-  if (!(type & (1u << (right + 16)))) {
-    *refs = 0;
-    return 0;
-  }
-
-  switch (right) {
-    case 0: *refs = e->send_urefs; break;
-    case 1: *refs = 1; break;
-    case 2: *refs = e->sonce; break;
-    case 3: *refs = 1; break;
-    case 4: *refs = e->dead_urefs; break;
-    default: *refs = 0; break;
-  }
-  return 0;
-}
-
 int port_insert_right(uint32_t name, uint32_t poly, uint32_t disposition) {
   IpcHold h;
   Entry* e = entry(name);

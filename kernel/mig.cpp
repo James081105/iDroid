@@ -630,18 +630,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
-    case gen::MIG_mach_port_get_refs: {
-      // (name, right) -> user refs in the task whose port received this request.
-      if (kind != Kobj::kTask) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
-      uint32_t refs = 0;
-      int kr = ipc::port_get_refs(static_cast<int>(rq.kobj_data), arg<uint32_t>(rq, 0),
-                                  arg<uint32_t>(rq, 4), &refs);
-      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &refs, 4);
-      return 0;
-    }
     case gen::MIG_mach_port_get_context_from_user: {
       // (name) -> context (this task's own ports)
       uint64_t ctx = 0;
