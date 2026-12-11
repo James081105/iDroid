@@ -1115,6 +1115,8 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
+  logf("hid enqueue: size=%u head=%u tail=%u new_tail=%u notify=%#x", size, head, tail,
+       new_tail, d.notify_port);
   if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE) && d.notify_port) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
@@ -1247,6 +1249,7 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kTouch) {
+    logf("touch input: finger=%u phase=%u x=%.3f y=%.3f", in.a, in.b, in.x, in.y);
     if (HidService* d = hid_service_for_page(kUsagePageDigitizer)) touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16;
