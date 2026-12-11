@@ -1165,7 +1165,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
   constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
   constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
-  uint32_t change = phase == 1 ? kPosition : (kRange | kTouch);
+  uint32_t change = phase == 1 ? kPosition : (kRange | kTouch | kPosition);
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
