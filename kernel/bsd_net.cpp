@@ -457,9 +457,15 @@ Sys resolve4(const uint64_t* a) {
   char query[320];
   int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
   char status[4];
-  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0 &&
-      send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
-      !memcmp(status, "222", 4)) {
+  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0;
+  if (ok) ok = send(fd, query, n, MSG_NOSIGNAL) == n;
+  if (ok) ok = recv(fd, status, 4, MSG_WAITALL) == 4;
+  if (ok) ok = !memcmp(status, "222", 4);
+  if (!ok) {
+    const int query_errno = errno;
+    logf("resolve4: %.*s dnsproxyd query failed (%s)", int(a[5]), name,
+         strerror(query_errno));
+  } else {
     // Presence, flags, family, type, protocol and address length are big-endian.
     // The sockaddr itself is native. No canonical name was requested.
     uint32_t present;
@@ -474,6 +480,7 @@ Sys resolve4(const uint64_t* a) {
     }
   }
   close(fd);
+  logf("resolve4: %.*s -> %zu bytes", int(a[5]), name, *len);
   return Sys::ok();
 }
 

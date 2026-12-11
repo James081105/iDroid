@@ -392,6 +392,7 @@ func buildRegistry(dt *dtNode) *regNode {
 	}
 	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
+	services = append(services, hid("keyboard", "Keyboard", 0x07, 0x06, nil))
 
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
