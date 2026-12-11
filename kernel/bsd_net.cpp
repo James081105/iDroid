@@ -448,8 +448,7 @@ void* resolve_worker(void* arg) {
   auto* request = static_cast<ResolveRequest*>(arg);
   addrinfo hints{};
   hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_protocol = IPPROTO_TCP;
+  hints.ai_flags = AI_ADDRCONFIG;
   request->rc = getaddrinfo(request->host.c_str(), nullptr, &hints, &request->result);
   return nullptr;
 }
