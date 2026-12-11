@@ -1,6 +1,7 @@
 // Darwin Internet sockets and Network.framework's network path queries.
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 #include "darwin.h"
@@ -434,8 +436,8 @@ Sys necp_action(const uint64_t* a) {
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 void net_fd_dup(int from, int to) { set_inert_ctl(to, is_inert_ctl(from)); }
 
-// The static NDK resolver cannot query this phone's DNS. Use Android's resolver
-// socket for AF_INET / SOCK_STREAM results, with the app's default network.
+// Use Bionic's resolver: it goes through Android's network resolver and works for
+// an app process without the supplementary groups required by /dev/socket/dnsproxyd.
 Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
@@ -448,38 +450,24 @@ Sys resolve4(const uint64_t* a) {
   *len = 0;
   if (!cap) return Sys::ok();
   if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return Sys::fail(d::err(errno));
-  timeval tv{5, 0};
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-  sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
-  char query[320];
-  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
-  char status[4];
-  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0;
-  if (ok) ok = send(fd, query, n, MSG_NOSIGNAL) == n;
-  if (ok) ok = recv(fd, status, 4, MSG_WAITALL) == 4;
-  if (ok) ok = !memcmp(status, "222", 4);
-  if (!ok) {
-    const int query_errno = errno;
-    logf("resolve4: %.*s dnsproxyd query failed (%s)", int(a[5]), name,
-         strerror(query_errno));
-  } else {
-    // Presence, flags, family, type, protocol and address length are big-endian.
-    // The sockaddr itself is native. No canonical name was requested.
-    uint32_t present;
-    struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-    static_assert(sizeof(Result) == 40);
-    while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-           recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-           ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-           result.addr.sin_family == AF_INET && !result.canon_len) {
-      memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-      *len += 4;
-    }
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_protocol = IPPROTO_TCP;
+  addrinfo* result = nullptr;
+  std::string host(name, static_cast<size_t>(a[5]));
+  int rc = getaddrinfo(host.c_str(), nullptr, &hints, &result);
+  if (rc != 0) {
+    logf("resolve4: %.*s getaddrinfo failed (%s)", int(a[5]), name, gai_strerror(rc));
+    return Sys::ok();
   }
-  close(fd);
+  for (addrinfo* ai = result; ai && *len + 4 <= cap; ai = ai->ai_next) {
+    if (ai->ai_family != AF_INET || ai->ai_addrlen < sizeof(sockaddr_in)) continue;
+    auto* addr = reinterpret_cast<sockaddr_in*>(ai->ai_addr);
+    memcpy(gp<uint8_t>(a[2]) + *len, &addr->sin_addr, 4);
+    *len += 4;
+  }
+  freeaddrinfo(result);
   logf("resolve4: %.*s -> %zu bytes", int(a[5]), name, *len);
   return Sys::ok();
 }
