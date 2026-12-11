@@ -1115,9 +1115,8 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (d.notify_port) {
-    // Notify for every event: a lift can queue before the client drains the press,
-    // and an empty-to-nonempty-only notification would leave that lift unread.
+  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE) && d.notify_port) {
+    // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
   }
@@ -1158,14 +1157,11 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
-  bool any = false;
-  for (auto& g : g_fingers) any |= g.down;
   f.down = phase != 2;
-  for (auto& g : g_fingers) any |= g.down;
   enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
   constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
   constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
-  uint32_t change = phase == 1 ? kPosition : (kRange | kTouch | kPosition);
+  uint32_t change = phase == 1 ? kPosition : (kRange | kTouch);
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
@@ -1175,6 +1171,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // begins (the Home gesture from the bottom edge) fails on moves without it.
   if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
   if (f.from_edge) change |= kFromEdgeTip;
+  bool any = false;
+  for (auto& g : g_fingers) any |= g.down;
 
   struct Element {
     HidEventHeader h;
@@ -1203,7 +1201,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     HidDigitizerEventData e{};
     e.size = sizeof e;
     e.type = kDigitizer;
-    e.options = kHidOptAbsolute | ((g.down || changed) ? kOptRange | kOptTouch : 0);
+    e.options = kHidOptAbsolute | (g.down ? kOptRange | kOptTouch : 0);
     e.depth = 1;
     e.x = g.x;
     e.y = g.y;
