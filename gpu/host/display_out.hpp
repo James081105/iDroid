@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The host's end of the display link (kernel/display_link.h): the window the library presents
 // the panel's pictures into, and each picture's way to the app as the buffer it was drawn in.
 //
@@ -86,7 +88,9 @@ class DisplayOut {
   }
 
  private:
-  static constexpr int32_t kImages = 5;
+  // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
+  // in flight at once (app/jni/display.c caches up to kBuffers = 16).
+  static constexpr int32_t kImages = 8;
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
