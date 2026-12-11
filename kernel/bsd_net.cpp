@@ -21,6 +21,7 @@
 #include "kevent.h"
 #include "log.h"
 #include "memobj.h"
+#include "signals.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -436,8 +437,26 @@ Sys necp_action(const uint64_t* a) {
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 void net_fd_dup(int from, int to) { set_inert_ctl(to, is_inert_ctl(from)); }
 
-// Use Bionic's resolver: it goes through Android's network resolver and works for
-// an app process without the supplementary groups required by /dev/socket/dnsproxyd.
+namespace {
+struct ResolveRequest {
+  std::string host;
+  addrinfo* result = nullptr;
+  int rc = EAI_AGAIN;
+};
+
+void* resolve_worker(void* arg) {
+  auto* request = static_cast<ResolveRequest*>(arg);
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_protocol = IPPROTO_TCP;
+  request->rc = getaddrinfo(request->host.c_str(), nullptr, &hints, &request->result);
+  return nullptr;
+}
+}  // namespace
+
+// Use Bionic's resolver on a host thread: the guest thread's stack and TLS are not a safe
+// place for the resolver's deeper libc calls.
 Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
@@ -450,24 +469,26 @@ Sys resolve4(const uint64_t* a) {
   *len = 0;
   if (!cap) return Sys::ok();
   if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
-  addrinfo hints{};
-  hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_protocol = IPPROTO_TCP;
-  addrinfo* result = nullptr;
-  std::string host(name, static_cast<size_t>(a[5]));
-  int rc = getaddrinfo(host.c_str(), nullptr, &hints, &result);
-  if (rc != 0) {
-    logf("resolve4: %.*s getaddrinfo failed (%s)", int(a[5]), name, gai_strerror(rc));
+  ResolveRequest request;
+  request.host.assign(name, static_cast<size_t>(a[5]));
+  pthread_t worker;
+  if (create_host_thread(&worker, nullptr, resolve_worker, &request) != 0) {
+    logf("resolve4: %.*s cannot start resolver thread", int(a[5]), name);
     return Sys::ok();
   }
-  for (addrinfo* ai = result; ai && *len + 4 <= cap; ai = ai->ai_next) {
+  pthread_join(worker, nullptr);
+  if (request.rc != 0) {
+    logf("resolve4: %.*s getaddrinfo failed (%s)", int(a[5]), name,
+         gai_strerror(request.rc));
+    return Sys::ok();
+  }
+  for (addrinfo* ai = request.result; ai && *len + 4 <= cap; ai = ai->ai_next) {
     if (ai->ai_family != AF_INET || ai->ai_addrlen < sizeof(sockaddr_in)) continue;
     auto* addr = reinterpret_cast<sockaddr_in*>(ai->ai_addr);
     memcpy(gp<uint8_t>(a[2]) + *len, &addr->sin_addr, 4);
     *len += 4;
   }
-  freeaddrinfo(result);
+  freeaddrinfo(request.result);
   logf("resolve4: %.*s -> %zu bytes", int(a[5]), name, *len);
   return Sys::ok();
 }
