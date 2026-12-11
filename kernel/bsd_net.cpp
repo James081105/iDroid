@@ -522,10 +522,10 @@ Sys resolve4(const uint64_t* a) {
   query[1] = static_cast<uint8_t>(id);
   query[2] = 0x01;
   query[3] = 0x00;
-  query[4] = query[5] = 0;
-  query[6] = 0;
-  query[7] = 1;
-  memset(query + 8, 0, 4);
+  query[4] = 0;
+  query[5] = 1;  // QDCOUNT: one question.
+  query[6] = query[7] = 0;  // ANCOUNT and NSCOUNT.
+  memset(query + 8, 0, 4);  // ARCOUNT.
   size_t qlen = 12, label = 0;
   for (size_t i = 0; i < a[5]; ++i) {
     if (name[i] != '.') {
