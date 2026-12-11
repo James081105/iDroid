@@ -1,7 +1,6 @@
 // Darwin Internet sockets and Network.framework's network path queries.
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <netdb.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
@@ -21,7 +20,7 @@
 #include "kevent.h"
 #include "log.h"
 #include "memobj.h"
-#include "signals.h"
+#include "path.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -438,24 +437,54 @@ void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 void net_fd_dup(int from, int to) { set_inert_ctl(to, is_inert_ctl(from)); }
 
 namespace {
-struct ResolveRequest {
-  std::string host;
-  addrinfo* result = nullptr;
-  int rc = EAI_AGAIN;
-};
+std::atomic<uint16_t> g_dns_id{0};
 
-void* resolve_worker(void* arg) {
-  auto* request = static_cast<ResolveRequest*>(arg);
-  addrinfo hints{};
-  hints.ai_family = AF_INET;
-  hints.ai_flags = AI_ADDRCONFIG;
-  request->rc = getaddrinfo(request->host.c_str(), nullptr, &hints, &request->result);
-  return nullptr;
+bool dns_skip_name(const uint8_t* buf, size_t len, size_t& off) {
+  while (off < len) {
+    uint8_t n = buf[off++];
+    if (!n) return true;
+    if ((n & 0xc0) == 0xc0) return off < len && ++off <= len;
+    if (n > 63 || off + n > len) return false;
+    off += n;
+  }
+  return false;
+}
+
+bool dns_nameserver(char* out, size_t cap) {
+  char file[512];
+  snprintf(file, sizeof file, "%s/private/etc/resolv.conf", path::root());
+  FILE* f = fopen(file, "r");
+  if (!f) return false;
+  bool found = false;
+  char line[256];
+  while (fgets(line, sizeof line, f)) {
+    char* p = line;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (strncmp(p, "nameserver", 10) != 0) continue;
+    p += 10;
+    if (*p != ' ' && *p != '\t') continue;
+    while (*p == ' ' || *p == '\t') ++p;
+    char* end = p;
+    while (*end && *end != '\n' && *end != '\r' && *end != ' ' && *end != '\t') ++end;
+    size_t n = static_cast<size_t>(end - p);
+    if (n && n < cap) {
+      memcpy(out, p, n);
+      out[n] = 0;
+      found = true;
+      break;
+    }
+  }
+  fclose(f);
+  return found;
+}
+
+uint16_t dns_be16(const uint8_t* p) {
+  return static_cast<uint16_t>((p[0] << 8) | p[1]);
 }
 }  // namespace
 
-// Use Bionic's resolver on a host thread: the guest thread's stack and TLS are not a safe
-// place for the resolver's deeper libc calls.
+// Query the nameserver in the guest root's resolv.conf directly. This stays on the
+// syscall thread's small host path and needs no supplementary groups or libc resolver state.
 Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
@@ -468,27 +497,96 @@ Sys resolve4(const uint64_t* a) {
   *len = 0;
   if (!cap) return Sys::ok();
   if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
-  ResolveRequest request;
-  request.host.assign(name, static_cast<size_t>(a[5]));
-  pthread_t worker;
-  if (create_host_thread(&worker, nullptr, resolve_worker, &request) != 0) {
-    logf("resolve4: %.*s cannot start resolver thread", int(a[5]), name);
+
+  char nameserver[64];
+  if (!dns_nameserver(nameserver, sizeof nameserver)) {
+    logf("resolve4: %.*s has no nameserver in resolv.conf", int(a[5]), name);
     return Sys::ok();
   }
-  pthread_join(worker, nullptr);
-  if (request.rc != 0) {
-    logf("resolve4: %.*s getaddrinfo failed (%s)", int(a[5]), name,
-         gai_strerror(request.rc));
+  sockaddr_in server{};
+  server.sin_family = AF_INET;
+  server.sin_port = htons(53);
+  if (inet_pton(AF_INET, nameserver, &server.sin_addr) != 1) {
+    logf("resolve4: bad nameserver %s", nameserver);
     return Sys::ok();
   }
-  for (addrinfo* ai = request.result; ai && *len + 4 <= cap; ai = ai->ai_next) {
-    if (ai->ai_family != AF_INET || ai->ai_addrlen < sizeof(sockaddr_in)) continue;
-    auto* addr = reinterpret_cast<sockaddr_in*>(ai->ai_addr);
-    memcpy(gp<uint8_t>(a[2]) + *len, &addr->sin_addr, 4);
-    *len += 4;
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return Sys::fail(d::err(errno));
+  timeval tv{3, 0};
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+  uint8_t query[512];
+  uint16_t id = g_dns_id.fetch_add(1, std::memory_order_relaxed);
+  query[0] = static_cast<uint8_t>(id >> 8);
+  query[1] = static_cast<uint8_t>(id);
+  query[2] = 0x01;
+  query[3] = 0x00;
+  query[4] = query[5] = 0;
+  query[6] = 0;
+  query[7] = 1;
+  memset(query + 8, 0, 4);
+  size_t qlen = 12, label = 0;
+  for (size_t i = 0; i < a[5]; ++i) {
+    if (name[i] != '.') {
+      ++label;
+      continue;
+    }
+    if (label) {
+      query[qlen++] = static_cast<uint8_t>(label);
+      memcpy(query + qlen, name + i - label, label);
+      qlen += label;
+      label = 0;
+    }
   }
-  freeaddrinfo(request.result);
-  logf("resolve4: %.*s -> %zu bytes", int(a[5]), name, *len);
+  if (label) {
+    query[qlen++] = static_cast<uint8_t>(label);
+    memcpy(query + qlen, name + a[5] - label, label);
+    qlen += label;
+  }
+  query[qlen++] = 0;
+  query[qlen++] = 0;
+  query[qlen++] = 1;
+  query[qlen++] = 0;
+  query[qlen++] = 1;
+
+  ssize_t sent = sendto(fd, query, qlen, 0, reinterpret_cast<sockaddr*>(&server), sizeof server);
+  uint8_t response[4096];
+  ssize_t got = sent == static_cast<ssize_t>(qlen)
+                    ? recvfrom(fd, response, sizeof response, 0, nullptr, nullptr)
+                    : -1;
+  int query_errno = errno;
+  close(fd);
+  if (got < 12) {
+    logf("resolve4: %.*s DNS query failed (%s)", int(a[5]), name, strerror(query_errno));
+    return Sys::ok();
+  }
+  if (dns_be16(response) != id || dns_be16(response + 2) & 0x000f) {
+    logf("resolve4: %.*s DNS response rejected", int(a[5]), name);
+    return Sys::ok();
+  }
+  uint16_t questions = dns_be16(response + 4);
+  uint16_t answers = dns_be16(response + 6);
+  size_t off = 12;
+  for (uint16_t i = 0; i < questions; ++i) {
+    if (!dns_skip_name(response, got, off) || off + 4 > static_cast<size_t>(got)) return Sys::ok();
+    off += 4;
+  }
+  for (uint16_t i = 0; i < answers && off + 12 <= static_cast<size_t>(got); ++i) {
+    if (!dns_skip_name(response, got, off)) break;
+    if (off + 10 > static_cast<size_t>(got)) break;
+    uint16_t type = dns_be16(response + off);
+    uint16_t cls = dns_be16(response + off + 2);
+    uint16_t rdlen = dns_be16(response + off + 8);
+    off += 10;
+    if (off + rdlen > static_cast<size_t>(got)) break;
+    if (type == 1 && cls == 1 && rdlen == 4 && *len + 4 <= cap) {
+      memcpy(gp<uint8_t>(a[2]) + *len, response + off, 4);
+      *len += 4;
+    }
+    off += rdlen;
+  }
+  logf("resolve4: %.*s via %s -> %zu bytes", int(a[5]), name, nameserver, *len);
   return Sys::ok();
 }
 
