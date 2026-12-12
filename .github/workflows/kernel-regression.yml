@@ -12,6 +12,8 @@ jobs:
   build:
     runs-on: xcode-27
     timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
       - name: Build Android arm64 kernel only
@@ -28,4 +30,15 @@ jobs:
         with:
           name: ${{ env.KERNEL_ARTIFACT }}
           path: out/
+          if-no-files-found: error
+      - name: Compile guest UIKit frame lookup
+        run: |
+          mkdir -p out-frame
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -lobjc tests/guest/uikit-frames.m -o out-frame/uikit-frames
+          codesign --force --sign - out-frame/uikit-frames
+          (cd out-frame && shasum -a 256 uikit-frames > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: uikit-frame-probe
+          path: out-frame/
           if-no-files-found: error
