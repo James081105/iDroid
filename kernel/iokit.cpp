@@ -1052,6 +1052,8 @@ HidService* hid_service_for_page(uint32_t page) {
   return nullptr;
 }
 
+// Translate the host event time without letting the HID queue's clock go backwards.
+uint64_t g_input_time = 0;
 uint64_t mach_time_of(uint64_t host_ns) {
   uint64_t at = commpage::absolute_time();
   if (host_ns) {
