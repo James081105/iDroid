@@ -92,3 +92,8 @@ KS=build/debug.keystore
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
 ls -l "$O/idroid.apk"
+
+# Include the ordinary UIKit test IPA in artifacts from this test branch only.
+if [ "${GITHUB_REF_NAME:-}" = codex/web-smoke-app ]; then
+  sh scripts/build-web-smoke.sh out
+fi
