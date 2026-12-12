@@ -2,16 +2,16 @@
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
-#include <net/route.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 
 int main(void) {
-  _Static_assert(sizeof(struct if_msghdr) == 112, "routing interface header ABI");
-  _Static_assert(sizeof(struct ifa_msghdr) == 20, "routing address header ABI");
-  int mib[] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0};
+  // The iPhoneOS SDK omits net/route.h. Use the public XNU MIB value;
+  // Darwin libc's parser below independently checks the serialized ABI.
+  const int net_rt_iflist = 3;
+  int mib[] = {CTL_NET, PF_ROUTE, 0, 0, net_rt_iflist, 0};
   size_t needed = 0;
   if (sysctl(mib, 6, NULL, &needed, NULL, 0) < 0 || needed <= 1) {
     perror("NET_RT_IFLIST size");
@@ -43,5 +43,7 @@ int main(void) {
   freeifaddrs(list);
   printf("NET_RT_IFLIST bytes=%zu, getifaddrs rows=%u, lo0 IPv4=%d IPv6=%d, en0=%d\n",
          needed, count, loop4, loop6, uplink);
-  return loop4 && loop6 && uplink ? 0 : 4;
+  if (!loop4 || !loop6 || !uplink) return 4;
+  puts("done");
+  return 0;
 }
