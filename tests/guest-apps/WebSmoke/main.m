@@ -22,6 +22,7 @@ static NSUInteger smokePresses;
 @property(nonatomic, strong) UILabel *status;
 @property(nonatomic, strong) UILabel *pressStatus;
 @property(nonatomic, strong) UITextField *field;
+- (void)openURLString:(NSString *)url;
 @end
 
 @implementation SmokeScene
@@ -44,9 +45,11 @@ static NSUInteger smokePresses;
   title.text = @"iDroid Web Smoke";
   title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle1];
   UITextField *field = [UITextField new];
-  field.placeholder = @"Type a short test phrase";
+  field.placeholder = @"Type test text or a full web URL";
   field.borderStyle = UITextBorderStyleRoundedRect;
   field.autocorrectionType = UITextAutocorrectionTypeNo;
+  field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+  field.spellCheckingType = UITextSpellCheckingTypeNo;
   field.accessibilityIdentifier = @"smoke-text-field";
   [field addTarget:self action:@selector(textChanged:) forControlEvents:UIControlEventEditingChanged];
   self.field = field;
@@ -61,8 +64,10 @@ static NSUInteger smokePresses;
   UIButton *public = [self button:@"Open example.org" action:@selector(openPublic:)];
   UIButton *insert = [self button:@"Insert test text in this field" action:@selector(insertText:)];
   UIButton *copy = [self button:@"Copy test URL to the pasteboard" action:@selector(copyURL:)];
+  UIButton *copyEntered = [self button:@"Copy entered URL" action:@selector(copyEnteredURL:)];
+  UIButton *openEntered = [self button:@"Open entered URL in Safari" action:@selector(openEnteredURL:)];
   UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:
-      @[title, field, self.status, self.pressStatus, insert, copy, local, public]];
+      @[title, field, self.status, self.pressStatus, insert, copy, copyEntered, openEntered, local, public]];
   stack.axis = UILayoutConstraintAxisVertical;
   stack.spacing = 18;
   stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -93,6 +98,36 @@ static NSUInteger smokePresses;
   (void)sender;
   UIPasteboard.generalPasteboard.string = @"https://example.org/";
   self.status.text = @"Test URL copied";
+}
+
+- (NSURL *)enteredWebURL {
+  NSString *value = [self.field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  NSURLComponents *parts = [NSURLComponents componentsWithString:value ?: @""];
+  NSString *scheme = parts.scheme.lowercaseString;
+  NSURL *url = parts.URL;
+  if ((![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) ||
+      !parts.host.length || parts.user || parts.password || !url) {
+    self.status.text = @"Enter a full HTTP or HTTPS URL without credentials";
+    return nil;
+  }
+  return url;
+}
+
+- (void)copyEnteredURL:(UIButton *)sender {
+  (void)sender;
+  NSURL *url = [self enteredWebURL];
+  if (!url) return;
+  UIPasteboard.generalPasteboard.string = url.absoluteString;
+  [self.field resignFirstResponder];
+  self.status.text = @"Entered URL copied";
+}
+
+- (void)openEnteredURL:(UIButton *)sender {
+  (void)sender;
+  NSURL *url = [self enteredWebURL];
+  if (!url) return;
+  [self.field resignFirstResponder];
+  [self openURLString:url.absoluteString];
 }
 
 - (void)textChanged:(UITextField *)field {
