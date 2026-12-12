@@ -803,12 +803,28 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       iosurface::unhold(surface_id);
       return;
     }
+    const uint8_t* pixels = static_cast<const uint8_t*>(base);
+    uint64_t stride = lay.bytes_per_row;
+    if (lay.pixel_format == hostlink::kRgb10XrAlpha8) {
+      // The panel shows the composited color plane, not the IOSurface's alpha plane.
+      const auto& color = lay.planes[0];
+      if (lay.plane_count != 2 || color.width < w || color.height < h ||
+          color.bytes_per_element != 4 || color.element_width != 1 || color.element_height != 1 ||
+          color.bytes_per_row < w * 4ull || color.bytes_per_row > color.size / h ||
+          color.offset > lay.alloc_size || color.size > lay.alloc_size - color.offset) {
+        ILOG(kMissing, "framebuffer: swap %u surface %u has invalid XR10 color plane", swap_id, surface_id);
+        iosurface::unhold(surface_id);
+        return;
+      }
+      pixels += color.offset;
+      stride = color.bytes_per_row;
+    }
     uint32_t old;
     {
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
+      g_front.picture = {pixels, w, h, stride, lay.pixel_format};
     }
     if (old) iosurface::unhold(old);
   }
