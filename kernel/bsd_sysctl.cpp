@@ -13,6 +13,7 @@
 
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys route_iflist(const uint64_t* a, int family, int index);
 namespace {
 
 namespace d = idroid::darwin;
@@ -245,6 +246,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
+  if (n == 6 && name[0] == 4 && name[1] == 17 && name[2] == 0 && name[4] == 3)
+    return route_iflist(a, name[3], name[5]);  // CTL_NET, PF_ROUTE, NET_RT_IFLIST
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
     // sysctl.name2oid: newp = name, oldp = int[]
     const char* nm = reinterpret_cast<const char*>(a[4]);

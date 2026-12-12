@@ -22,7 +22,9 @@ jobs:
           mkdir -p out
           cp build/android/ikernel out/ikernel
           git rev-parse HEAD > out/SOURCE_COMMIT
-          (cd out && shasum -a 256 ikernel SOURCE_COMMIT > SHA256SUMS)
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -Wall -Wextra -Werror tests/guest/iflist.c -o out/iflist
+          codesign -f -s - out/iflist
+          (cd out && shasum -a 256 ikernel iflist SOURCE_COMMIT > SHA256SUMS)
           echo "KERNEL_ARTIFACT=ikernel-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v7
         with:

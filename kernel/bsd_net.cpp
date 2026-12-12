@@ -1,10 +1,13 @@
 // Darwin Internet sockets and Network.framework's network path queries.
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -370,7 +373,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
 }
 
 // A UDP connect selects a route without sending any packets.
-bool ipv4_route() {
+bool ipv4_route(sockaddr_in* local = nullptr) {
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return false;
   sockaddr_in dst{};
@@ -378,9 +381,84 @@ bool ipv4_route() {
   dst.sin_port = htons(80);
   dst.sin_addr.s_addr = htonl(0xc0000201);
   bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  if (ok && local) {
+    socklen_t len = sizeof *local;
+    ok = getsockname(fd, reinterpret_cast<sockaddr*>(local), &len) == 0 && len == sizeof *local;
+  }
   close(fd);
   return ok;
 }
+
+// Darwin routing message v5 / NET_RT_IFLIST. Report the same virtual links as NECP;
+// take address values from the host rather than publishing Linux link names or MACs.
+struct IfList {
+  struct Header {
+    uint16_t len;
+    uint8_t version, type;
+    uint32_t addrs, flags;
+    uint16_t index, pad;
+  };
+  struct Info {
+    Header header;
+    uint8_t type, prefix[7];
+    uint32_t mtu, unused[21];
+  };
+  struct Addr {
+    Header header;
+    uint32_t metric;
+  };
+  struct LinkAddr {
+    uint8_t len, family;
+    uint16_t index;
+    uint8_t type, nlen, alen, slen;
+    char name[12];
+  };
+  static_assert(sizeof(Info) == 112 && sizeof(Addr) == 20 && sizeof(LinkAddr) == 20);
+
+  uint8_t bytes[2048]{};
+  size_t size = 0;
+  template <class T> void append(const T& v) {
+    memcpy(bytes + size, &v, sizeof v);
+    size += sizeof v;
+  }
+
+  void link(uint16_t index, uint32_t flags, uint8_t type, uint32_t mtu, const char (&name)[4]) {
+    Info info{};
+    info.header = {sizeof(Info) + sizeof(LinkAddr), 5, 0x0e, 0x10, flags, index, 0};
+    info.type = type;
+    info.mtu = mtu;
+    LinkAddr link{sizeof(LinkAddr), 18, index, type, 3, 0, 0, {}};
+    memcpy(link.name, name, 3);
+    append(info);
+    append(link);
+  }
+
+  void address(uint16_t index, uint32_t flags, const sockaddr* addr, const sockaddr* mask) {
+    constexpr int kInet6 = 30;
+    uint8_t raw[28]{}, raw_mask[28]{};
+    const auto family = addr->sa_family;
+    const size_t len = family == AF_INET ? 16 : 28;
+    const bool have_mask = mask && mask->sa_family == family;
+    const uint16_t msg_len = sizeof(Addr) + len * (have_mask ? 2 : 1);
+    if (msg_len > sizeof bytes - size) return;
+    raw[0] = raw_mask[0] = len;
+    raw[1] = raw_mask[1] = family == AF_INET ? 2 : kInet6;
+    if (family == AF_INET) {
+      memcpy(raw + 4, &reinterpret_cast<const sockaddr_in*>(addr)->sin_addr, 4);
+      if (have_mask) memcpy(raw_mask + 4, &reinterpret_cast<const sockaddr_in*>(mask)->sin_addr, 4);
+    } else {
+      auto* sin6 = reinterpret_cast<const sockaddr_in6*>(addr);
+      memcpy(raw + 8, &sin6->sin6_addr, 16);
+      if (sin6->sin6_scope_id) { uint32_t scope = index; memcpy(raw + 24, &scope, 4); }
+      if (have_mask) memcpy(raw_mask + 8, &reinterpret_cast<const sockaddr_in6*>(mask)->sin6_addr, 16);
+    }
+    Addr hdr{{msg_len, 5, 0x0c, have_mask ? 0x24u : 0x20u, flags, index, 0}, 0};
+    append(hdr);
+    if (have_mask) { memcpy(bytes + size, raw_mask, len); size += len; }
+    memcpy(bytes + size, raw, len);
+    size += len;
+  }
+};
 
 Sys necp_action(const uint64_t* a) {
   if (fcntl(static_cast<int>(a[0]), F_GETFD) < 0) return Sys::fail(d::EBADF_);
@@ -432,6 +510,83 @@ Sys necp_action(const uint64_t* a) {
   }
 }
 }  // namespace
+
+Sys route_iflist(const uint64_t* a, int family, int index) {
+  if (a[4]) return Sys::fail(d::EPERM_);
+  if (family != 0 && family != 2 && family != 30 && family != 18)
+    return Sys::fail(d::EAFNOSUPPORT_);
+  if (!vm::range_in_guest(a[3], sizeof(uint64_t))) return Sys::fail(d::EFAULT_);
+
+  constexpr uint32_t kUpRunning = 0x41, kLoopback = 0x8;
+  const auto accepts = [&](int af) { return !family || family == af; };
+  IfList list;
+  if (!index || index == 1) {
+    constexpr uint32_t flags = kUpRunning | kLoopback;
+    list.link(1, flags, 24, 16384, "lo0");
+    if (accepts(2)) {
+      sockaddr_in loop{}, mask{};
+      loop.sin_family = mask.sin_family = AF_INET;
+      loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      mask.sin_addr.s_addr = htonl(0xff000000);
+      list.address(1, flags, reinterpret_cast<sockaddr*>(&loop), reinterpret_cast<sockaddr*>(&mask));
+    }
+    if (accepts(30)) {
+      sockaddr_in6 loop{}, mask{};
+      loop.sin6_family = mask.sin6_family = AF_INET6;
+      loop.sin6_addr = in6addr_loopback;
+      memset(&mask.sin6_addr, 0xff, sizeof mask.sin6_addr);
+      list.address(1, flags, reinterpret_cast<sockaddr*>(&loop), reinterpret_cast<sockaddr*>(&mask));
+    }
+  }
+  if (!index || index == static_cast<int>(kInterfaceIndex)) {
+    sockaddr_in source{};
+    const bool routed = ipv4_route(&source);
+    const uint32_t flags = routed ? kUpRunning : 0;
+    list.link(kInterfaceIndex, flags, 6, 1500, "en0");
+    if (routed) {
+      ifaddrs* all = nullptr;
+      bool found_source = false;
+      if (getifaddrs(&all) == 0) {
+        const char* uplink = nullptr;
+        for (auto* it = all; it; it = it->ifa_next) {
+          if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+          if (reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr == source.sin_addr.s_addr) {
+            found_source = true;
+            uplink = it->ifa_name;
+            if (accepts(2)) list.address(kInterfaceIndex, flags, it->ifa_addr, it->ifa_netmask);
+            break;
+          }
+        }
+        if (uplink && accepts(30)) {
+          for (auto* it = all; it; it = it->ifa_next)
+            if (it->ifa_addr && it->ifa_addr->sa_family == AF_INET6 && !strcmp(uplink, it->ifa_name))
+              list.address(kInterfaceIndex, flags, it->ifa_addr, it->ifa_netmask);
+        }
+        freeifaddrs(all);
+      }
+      if (!found_source && accepts(2))
+        list.address(kInterfaceIndex, flags, reinterpret_cast<sockaddr*>(&source), nullptr);
+    }
+  }
+
+  // Check actual page access through the host, not just that the addresses are
+  // numerically in the guest region. Never copy more than the serialized result.
+  iovec remote{gp<void>(a[3]), sizeof(uint64_t)};
+  uint64_t cap = 0, need = list.size;
+  iovec local{&cap, sizeof cap};
+  if (a[2] && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != sizeof cap)
+    return Sys::fail(d::EFAULT_);
+  if (a[2] && cap >= need && need) {
+    if (!vm::range_in_guest(a[2], need)) return Sys::fail(d::EFAULT_);
+    iovec dest{gp<void>(a[2]), list.size}, result{list.bytes, list.size};
+    if (process_vm_writev(getpid(), &result, 1, &dest, 1, 0) != static_cast<ssize_t>(need))
+      return Sys::fail(d::EFAULT_);
+  }
+  local.iov_base = &need;
+  if (process_vm_writev(getpid(), &local, 1, &remote, 1, 0) != sizeof need)
+    return Sys::fail(d::EFAULT_);
+  return a[2] && cap < need ? Sys::fail(d::ENOMEM_) : Sys::ok();
+}
 
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 void net_fd_dup(int from, int to) { set_inert_ctl(to, is_inert_ctl(from)); }
