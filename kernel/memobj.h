@@ -54,4 +54,8 @@ void reset_lock_after_fork();
 // temporarily write-protected for CoW). O(1) fast exit when no CoW mappings exist.
 int logical_prot(uint64_t addr, int host_prot);
 
+// MADV_ZERO subset: discard writable private anonymous guest pages. Unsupported
+// mappings are refused without reading through the advised guest pointer.
+int zero_private_anonymous(uint64_t addr, uint64_t len);
+
 }  // namespace idroid::memobj

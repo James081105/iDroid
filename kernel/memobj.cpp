@@ -554,6 +554,23 @@ int logical_prot(uint64_t addr, int host_prot) {
   return host_prot;
 }
 
+int zero_private_anonymous(uint64_t addr, uint64_t len) {
+  const uint64_t end = addr + len;
+  for (uint64_t at = addr; at < end;) {
+    MapInfo m;
+    if (!map_info(at, &m)) return 1;  // KERN_INVALID_ADDRESS
+    if (!(logical_prot(at, m.prot) & PROT_WRITE)) return 2;  // KERN_PROTECTION_FAILURE
+    if (!(m.prot & PROT_WRITE)) return 8;  // a clean snapshot, not writable yet on the host
+    if (m.shared) return 2;
+    if (m.path[0] && strncmp(m.path, "[anon:", 6) != 0) return 8;  // cannot discard file-backed memory
+    const uint64_t next = std::min(m.hi, end);
+    if (madvise(reinterpret_cast<void*>(at), next - at, MADV_DONTNEED) != 0)
+      return errno == ENOMEM ? 6 : 8;  // let userspace fall back to clearing
+    at = next;
+  }
+  return 0;
+}
+
 int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (!size) return 0;
   if (!vm::range_in_guest(src, size) || !vm::range_in_guest(dst, size)) return 1;
