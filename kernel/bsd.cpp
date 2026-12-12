@@ -1199,11 +1199,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_mprotect: {
       uint64_t addr = vm::round_down(a[0]), len = vm::round_up(a[0] + a[1] - addr);
-      if (!vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(addr, len)) {
+        ILOG(kMissing, "bsd mprotect %#llx+%#llx: outside guest range",
+             (unsigned long long)addr, (unsigned long long)len);
+        return Sys::fail(d::EINVAL_);
+      }
       int prot = linux_prot(a[2]);
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
-      return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+      if (mprotect(reinterpret_cast<void*>(addr), len, prot) == 0) return Sys::ok();
+      const int error = errno;
+      ILOG(kMissing, "bsd mprotect %#llx+%#llx prot %d: host errno %d",
+           (unsigned long long)addr, (unsigned long long)len, prot, error);
+      return Sys::fail(d::err(error));
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page

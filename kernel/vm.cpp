@@ -336,10 +336,18 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
 int protect(uint64_t a, uint64_t size, int prot) {
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
   if (!len) return 0;
-  if (!range_in_guest(addr, len)) return 1;
+  if (!range_in_guest(addr, len)) {
+    ILOG(kMissing, "mach_vm_protect %#llx+%#llx prot %d: outside guest range",
+         (unsigned long long)addr, (unsigned long long)len, prot);
+    return 1;
+  }
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   memobj::on_protect(addr, len, prot);
-  return mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2;  // KERN_PROTECTION_FAILURE
+  if (mprotect(reinterpret_cast<void*>(addr), len, prot) == 0) return 0;
+  const int error = errno;
+  ILOG(kMissing, "mach_vm_protect %#llx+%#llx prot %d: host errno %d",
+       (unsigned long long)addr, (unsigned long long)len, prot, error);
+  return 2;  // KERN_PROTECTION_FAILURE
 }
 
 int deallocate(uint64_t a, uint64_t size) {
