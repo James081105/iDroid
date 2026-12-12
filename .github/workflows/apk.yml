@@ -148,6 +148,17 @@ jobs:
           path: out/
           if-no-files-found: error
 
+      - name: Compile directed condvar guest regression
+        run: |
+          mkdir -p condvar-probe
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 tests/guest/condtarget.c -o condvar-probe/condtarget
+          codesign --force --sign - condvar-probe/condtarget
+          (cd condvar-probe && shasum -a 256 condtarget > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: condvar-probe
+          path: condvar-probe/
+          if-no-files-found: error
       - name: Compile guest memory headroom probe
         run: |
           mkdir -p memory-probe
