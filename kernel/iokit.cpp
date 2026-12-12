@@ -55,6 +55,7 @@ constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
+constexpr int32_t kIOReturnExclusiveAccess = static_cast<int32_t>(0xe00002c5);
 constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
 
 // The built-in panel the framebuffer service reports (iPhone14,7).
@@ -979,14 +980,6 @@ void swap_end(Swap swap) {
 
 }  // namespace
 
-void reset_after_fork() {
-  // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
-  new (&g_swaps_lock) std::mutex();
-  new (&g_swaps_changed) std::condition_variable();
-  g_swaps.clear();
-  g_swaps_pid = 0;
-}
-
 namespace {
 
 // ---- input: the touch sensor and the buttons -------------------------------------------------
@@ -1010,13 +1003,37 @@ constexpr uint32_t kUsagePageKeyboard = 0x07, kUsagePageConsumer = 0x0C, kUsageP
 
 struct HidService {
   int node = -1;
+  int connection = -1;           // the one user client allowed for this service
   uint32_t usage_page = 0;       // PrimaryUsagePage: which of the host's events it reports
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
-  uint32_t notify_port = 0;      // the client's receive right, by name
+  ipc::PortRef notify_port;      // retained send right to the client's notification port
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; float x, y; } g_fingers[5];
+
+// The mach time of a moment of the host's monotonic clock, for an input event that says
+// when it happened (0, or a time that cannot be one: now). Never before the one given
+// last: an event queue's times do not go back. Lock held.
+uint64_t g_input_time = 0;
+
+void reset_hid_after_fork() {
+  // Only the calling thread survives a fork; an inherited lock may have been held by it.
+  new (&g_hid_lock) std::mutex();
+  g_hid.clear();  // the retained rights belong to the parent task
+  for (auto& f : g_fingers) f = {};
+  g_input_time = 0;
+}
+
+void reset_hid_exec() {
+  // Hostlink's reader survives exec, so stop new callbacks and use the existing mutex.
+  hostlink::set_input_sink(nullptr);
+  std::lock_guard<std::mutex> hold(g_hid_lock);
+  for (auto& h : g_hid) ipc::release_send(h.notify_port);
+  g_hid.clear();
+  for (auto& f : g_fingers) f = {};
+  g_input_time = 0;
+}
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1025,7 +1042,7 @@ HidService* hid_service(int node) {
   HidService h;
   h.node = node;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
-  g_hid.push_back(h);
+  g_hid.push_back(std::move(h));
   return &g_hid.back();
 }
 
@@ -1042,10 +1059,6 @@ uint64_t mach_time_now() {
   return t + off;
 }
 
-// The mach time of a moment of the host's monotonic clock, for an input event that says
-// when it happened (0, or a time that cannot be one: now). Never before the one given
-// last: an event queue's times do not go back. Lock held.
-uint64_t g_input_time = 0;
 uint64_t mach_time_of(uint64_t host_ns) {
   uint64_t at = mach_time_now();
   if (host_ns) {
@@ -1087,6 +1100,17 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
   moves = 0;
 }
 
+// Tell the client that its data queue has an entry. Lock held.
+void hid_notify(HidService& d) {
+  if (!d.queue || !d.notify_port) return;
+  uint32_t msg[6] = {0, 24, 0, 0, 0, 0};
+  uint64_t kr = ipc::kernel_send_ref(d.notify_port, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+  if (kr)
+    logf("hid notify: port=%u gen=%u head=%u tail=%u failed=%#llx", d.notify_port.port, d.notify_port.gen,
+         __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE), __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE),
+         static_cast<unsigned long long>(kr));
+}
+
 // IOSharedDataQueue::enqueue. Lock held.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (!d.queue) return;
@@ -1115,13 +1139,9 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  logf("hid enqueue: size=%u head=%u tail=%u new_tail=%u notify=%#x", size, head, tail,
-       new_tail, d.notify_port);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE) && d.notify_port) {
-    // Data available: an empty message to the notification port.
-    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
-  }
+  logf("hid enqueue: size=%u head=%u tail=%u new_tail=%u notify=%u/%u", size, head, tail, new_tail,
+       d.notify_port.port, d.notify_port.gen);
+  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) hid_notify(d);
 }
 
 struct HidEventHeader {
@@ -1302,6 +1322,26 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 }
 
 }  // namespace
+
+void reset_after_fork() {
+  // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
+  new (&g_swaps_lock) std::mutex();
+  new (&g_swaps_changed) std::condition_variable();
+  g_swaps.clear();
+  g_swaps_pid = 0;
+  reset_hid_after_fork();
+}
+
+void reset() {
+  // The display's host thread survives exec: keep its synchronization objects alive.
+  {
+    std::lock_guard<std::mutex> hold(g_swaps_lock);
+    g_swaps.clear();
+    if (g_swaps_pid != getpid()) g_swaps_pid = 0;
+    g_swaps_changed.notify_all();
+  }
+  reset_hid_exec();
+}
 
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
   *raw = name[0] == 'r';
@@ -1609,19 +1649,42 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2864:  // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
       return true;
-    case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
+    case 2818: case 2867: {  // io_connect_set_notification_port(_64)(type, port, reference)
       if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
           conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(g_conns[rq.kobj_data].node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        HidService* h = hid_service(g_conns[rq.kobj_data].node);
+        ipc::PortRef ref;
+        if (rq.nports && rq.ports[0] && !ipc::retain_send(rq.ports[0], &ref)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        ipc::release_send(h->notify_port);
+        h->notify_port = std::move(ref);
+        logf("hid notify: registered node=%d port=%u gen=%u", h->node, h->notify_port.port,
+             h->notify_port.gen);
+        if (h->queue && __atomic_load_n(&h->queue[1], __ATOMIC_ACQUIRE) !=
+                            __atomic_load_n(&h->queue[2], __ATOMIC_ACQUIRE))
+          hid_notify(*h);
       }
       return true;
+    }
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
-      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))
-        gpu::close(g_conns[rq.kobj_data].type);
+      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) {
+        const Connection& cn = g_conns[rq.kobj_data];
+        if (conforms(g_nodes[cn.node], "IOHIDEventService")) {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          HidService* h = hid_service(cn.node);
+          if (h->connection == static_cast<int>(rq.kobj_data)) {
+            ipc::release_send(h->notify_port);
+            h->notify_port = {};
+            h->connection = -1;
+          }
+        }
+        if (conforms(g_nodes[cn.node], gpu::kServiceClass)) gpu::close(cn.type);
+      }
       if (rq.id == 2828 || rq.id == 2821) out.u32(0);  // result
       return true;
     case 2831:  // io_service_get_busy_state
@@ -1645,18 +1708,26 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u32(0);  // result
         return true;
       }
+      const bool hid = conforms(g_nodes[node], "IOHIDEventService");
+      if (hid && type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
       if (conforms(g_nodes[node], gpu::kServiceClass)) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
+      const uint32_t connection = static_cast<uint32_t>(g_conns.size());
       g_conns.push_back({node, type});
-      if (conforms(g_nodes[node], "IOHIDEventService")) {
-        if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
+      if (hid) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(node);
+        HidService* h = hid_service(node);
+        if (h->connection >= 0) {
+          g_conns.pop_back();
+          out.ret = kIOReturnExclusiveAccess;
+          return true;
+        }
+        h->connection = static_cast<int>(connection);
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
-      out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, g_conns.size() - 1));
+      out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, connection));
       out.u32(0);  // result
       return true;
     }
@@ -1888,6 +1959,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // IOHIDEventServiceUserClient: 0 open(options), 1 close. Nothing here answers
         // copyEvent or takes element values.
         if (selector > 1) { out.ret = kIOReturnUnsupported; return true; }
+        if (selector == 1) {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          HidService* h = hid_service(cn.node);
+          if (h->connection == static_cast<int>(rq.kobj_data)) {
+            ipc::release_send(h->notify_port);
+            h->notify_port = {};
+            h->connection = -1;
+          }
+        }
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;

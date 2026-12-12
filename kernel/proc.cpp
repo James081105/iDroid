@@ -240,6 +240,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
   gpu::reset();
+  iokit::reset();
   loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
   commpage::install();
   loader::Image exe;
@@ -658,7 +659,6 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
-  iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
   exec_image(path_copy, argv, envp);

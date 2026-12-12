@@ -20,4 +20,7 @@ uint64_t user_client_trap(const uint64_t* a);
 // In a fork's child: the display's swaps are shown by a thread of the parent's.
 void reset_after_fork();
 
+// exec: the old image's connections and retained notification rights are gone.
+void reset();
+
 }  // namespace idroid::iokit

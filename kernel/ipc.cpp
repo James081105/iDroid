@@ -140,6 +140,11 @@ constexpr uint32_t kMaxPorts = 1u << 16;
 constexpr uint32_t kMaxNames = 1u << 16;
 constexpr int kRing = 1024;
 
+struct RetainedRef {
+  uint32_t port;
+  uint32_t gen;
+};
+
 struct Task {
   bool used;
   int32_t pid;
@@ -155,6 +160,8 @@ struct Task {
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
+  RetainedRef* retained;        // kernel-owned send rights, independent of task-local names
+  uint32_t nretained, cap_retained;
   bool ever_used;               // slot has been allocated at least once
 };
 
@@ -562,6 +569,54 @@ bool handle_object(mig::Kobj k) {
   return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
          k == mig::Kobj::kVoucher;
+}
+
+void drop_send(uint32_t id);
+
+bool retain_send_impl(uint32_t name, PortRef* ref) {
+  IpcHold h;
+  if (!ref) return false;
+  *ref = {};
+  Entry* e = entry(name);
+  if (!e || e->dead_urefs || e->port == kDead) return false;
+  Port& p = g->ports[e->port];
+  if (!p.used || !p.alive || e->port_gen != p.gen) return false;
+  if (e->send_urefs) {
+    p.srights++;
+  } else if (e->recv) {
+    p.srights++;
+    p.mscount++;
+  } else {
+    return false;
+  }
+  Task& tk = g->tasks[g_task];
+  if (tk.nretained == tk.cap_retained) {
+    uint32_t cap = tk.cap_retained ? tk.cap_retained * 2 : 4;
+    RetainedRef* grown = shm::make<RetainedRef>(cap);
+    if (tk.nretained) memcpy(grown, tk.retained, tk.nretained * sizeof(RetainedRef));
+    shm::free(tk.retained);
+    tk.retained = grown;
+    tk.cap_retained = cap;
+  }
+  tk.retained[tk.nretained++] = {e->port, p.gen};
+  *ref = PortRef(e->port, p.gen, g_task);
+  return true;
+}
+
+void release_send_impl(PortRef& ref) {
+  IpcHold h;
+  if (!ref) return;
+  if (ref.task >= 0 && ref.task < kMaxTasks) {
+    Task& tk = g->tasks[ref.task];
+    for (uint32_t i = 0; i < tk.nretained; ++i) {
+      if (tk.retained[i].port == ref.port && tk.retained[i].gen == ref.gen) {
+        tk.retained[i] = tk.retained[--tk.nretained];
+        break;
+      }
+    }
+  }
+  if (port_alive(ref.port, ref.gen)) drop_send(ref.port);
+  ref = {};
 }
 
 void drop_send(uint32_t id) {
@@ -1452,6 +1507,10 @@ int new_task(int32_t pid) {
 
 // ---- public -------------------------------------------------------------------------------
 
+bool retain_send(uint32_t name, PortRef* ref) { return retain_send_impl(name, ref); }
+
+void release_send(PortRef& ref) { release_send_impl(ref); }
+
 void init(int32_t pid) {
   g = shm::make<Ipc>();
   g_names_all = shm::make<Entry>(static_cast<size_t>(kMaxTasks) * kMaxNames);
@@ -1551,6 +1610,11 @@ void task_destroy(int t) {
   }
   for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
   for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
+  for (uint32_t i = 0; i < tk.nretained; ++i)
+    if (port_alive(tk.retained[i].port, tk.retained[i].gen)) drop_send(tk.retained[i].port);
+  shm::free(tk.retained);
+  tk.retained = nullptr;
+  tk.nretained = tk.cap_retained = 0;
   // Its threads and semaphores go with it (whoever else holds a right has a dead name).
   while (uint32_t id = tk.owned_head) {
     owner_unlink(id);
@@ -2191,6 +2255,22 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   m->sender_uid = m->sender_gid = 0;
   m->dest_right = right;
   enqueue(dest_id, m);
+  return MACH_MSG_SUCCESS;
+}
+
+uint64_t kernel_send_ref(const PortRef& ref, const uint8_t* msg, uint32_t size) {
+  IpcHold h;
+  if (!msg || size < 24 || !port_alive(ref.port, ref.gen)) return MACH_SEND_INVALID_DEST;
+  uint32_t bits, id;
+  memcpy(&bits, msg, 4);
+  memcpy(&id, msg + 20, 4);
+  Msg* m;
+  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
+  if (r) return r;
+  m->sender_pid = 0;
+  m->sender_uid = m->sender_gid = 0;
+  m->dest_right = R_SEND;
+  enqueue(ref.port, m);
   return MACH_MSG_SUCCESS;
 }
 

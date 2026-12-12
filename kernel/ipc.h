@@ -111,10 +111,46 @@ struct MsgArgs {
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 
+// A retained send right, independent of the task-local name it came from. The generation
+// prevents a recycled port slot from receiving a stale notification.
+struct PortRef {
+  uint32_t port = 0;
+  uint32_t gen = 0;
+  int32_t task = -1;
+  PortRef() = default;
+  PortRef(uint32_t p, uint32_t g, int32_t t) : port(p), gen(g), task(t) {}
+  PortRef(const PortRef&) = delete;
+  PortRef& operator=(const PortRef&) = delete;
+  PortRef(PortRef&& other) noexcept : port(other.port), gen(other.gen), task(other.task) {
+    other.port = other.gen = 0;
+    other.task = -1;
+  }
+  PortRef& operator=(PortRef&& other) noexcept {
+    if (this != &other) {
+      port = other.port;
+      gen = other.gen;
+      task = other.task;
+      other.port = other.gen = 0;
+      other.task = -1;
+    }
+    return *this;
+  }
+  explicit operator bool() const { return port != 0; }
+};
+
+// Retains a send right to the port named in the current task. A receive right is converted
+// with MAKE_SEND semantics; a send right is copied. Returns false for a dead or rightless name.
+bool retain_send(uint32_t name, PortRef* ref);
+// Releases and clears the retained right. A moved-from reference is empty and harmless.
+void release_send(PortRef& ref);
+
 // Sends a message the kernel built (a MIG reply, a notification, a timer expiry) to
 // `port_name` in the task's space with `disposition` (MOVE_SEND_ONCE, ...). `msg` is a
 // complete message with header; port descriptors carry names in the task's space.
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size);
+
+// Sends a kernel-built message to a retained port reference.
+uint64_t kernel_send_ref(const PortRef& ref, const uint8_t* msg, uint32_t size);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
