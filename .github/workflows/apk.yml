@@ -148,6 +148,17 @@ jobs:
           path: out/
           if-no-files-found: error
 
+      - name: Compile compressed IOSurface fallback regression
+        run: |
+          mkdir -p iosurface-probe
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -fobjc-arc -framework Foundation -framework IOSurface tests/guest/surfacefallback.m -o iosurface-probe/surfacefallback
+          codesign --force --sign - iosurface-probe/surfacefallback
+          (cd iosurface-probe && shasum -a 256 surfacefallback > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iosurface-probe
+          path: iosurface-probe/
+          if-no-files-found: error
       - name: Compile guest memory headroom probe
         run: |
           mkdir -p memory-probe
