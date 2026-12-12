@@ -116,6 +116,15 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
+constexpr uint32_t kRgb10Xr = 0x77333072;  // 'w30r', 30RGBLEPackedWideGamut
+
+// Compress XR's nominal SDR codes (384..894) into display bytes. This clips
+// extended-range values; the link does not carry HDR or color-space metadata.
+constexpr uint8_t xr8(uint32_t code) {
+  return code <= 384 ? 0 : code >= 894 ? 255 : static_cast<uint8_t>((code - 384 + 1) >> 1);
+}
+static_assert(xr8(0) == 0 && xr8(384) == 0 && xr8(640) == 128 && xr8(894) == 255 && xr8(1023) == 255);
+
 // Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
 uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   auto lock = g_scanout_lock.load();
@@ -125,7 +134,7 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   out->resize(static_cast<size_t>(p.width) * p.height * 4);
   uint8_t* d = out->data();
   constexpr uint64_t kPrime = 0x100000001b3ull;
-  uint64_t h0 = 0xcbf29ce484222325ull ^ (static_cast<uint64_t>(p.width) << 32 | p.height);
+  uint64_t h0 = 0xcbf29ce484222325ull ^ (static_cast<uint64_t>(p.width) << 32 | p.height) ^ p.pixel_format;
   uint64_t h1 = 0x9e3779b97f4a7c15ull ^ h0;
   uint64_t h2 = 0xbf58476d1ce4e5b9ull ^ h1;
   uint64_t h3 = 0x94d049bb133111ebull ^ h2;
@@ -134,7 +143,19 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
-    const uint8_t* s = p.bgra + y * p.bytes_per_row;
+    const uint8_t* s = p.pixels + y * p.bytes_per_row;
+    if (p.pixel_format == kRgb10Xr) {
+      for (uint32_t x = 0; x < p.width; ++x, s += 4, d += 4) {
+        uint32_t px;
+        memcpy(&px, s, sizeof px);  // little-endian host, B in bits 0..9
+        d[0] = xr8((px >> 20) & 1023);
+        d[1] = xr8((px >> 10) & 1023);
+        d[2] = xr8(px & 1023);
+        d[3] = 0xff;
+        h0 = (h0 ^ px) * kPrime;
+      }
+      continue;
+    }
     uint32_t x = 0;
 #ifdef __aarch64__
     for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {

@@ -55,14 +55,15 @@ void set_input_sink(InputSink sink);
 // The panel is switched on or off (it starts on).
 void power(bool on);
 
-// The picture: what the framebuffer shows now, BGRA rows of bytes_per_row bytes. The link
+// The picture: what the framebuffer shows now, in rows of bytes_per_row bytes. The link
 // reads it between lock and unlock (lock: false if there is none), when it is told the
 // picture changed and has a client to send it to: at most kMaxFps times a second, and
 // not at all if what it reads is what it sent last.
 struct Picture {
-  const uint8_t* bgra;
+  const uint8_t* pixels;
   uint32_t width, height;
   uint64_t bytes_per_row;
+  uint32_t pixel_format;
 };
 inline constexpr int kMaxFps = 30;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
