@@ -1,0 +1,31 @@
+name: Kernel regression artifact
+
+on:
+  push:
+    branches: ["codex/kernel-regression-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Android arm64 kernel only
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          test -d "$ANDROID_NDK"
+          scripts/build.sh
+          mkdir -p out
+          cp build/android/ikernel out/ikernel
+          git rev-parse HEAD > out/SOURCE_COMMIT
+          (cd out && shasum -a 256 ikernel SOURCE_COMMIT > SHA256SUMS)
+          echo "KERNEL_ARTIFACT=ikernel-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.KERNEL_ARTIFACT }}
+          path: out/
+          if-no-files-found: error
