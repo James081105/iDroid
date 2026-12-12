@@ -19,6 +19,7 @@
 #include "trap.h"
 #include "gen/trap_names.inc"
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 namespace {
 
@@ -29,6 +30,56 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 
 std::atomic<uint64_t> g_next_coalition{100};
+
+// The host reports both resident anonymous memory and pages in swap. Counting
+// swap matters: otherwise an app consuming the device's swap would look small.
+bool read_proc_text(const char* path, char* text, size_t cap) {
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  const ssize_t n = read(fd, text, cap - 1);
+  close(fd);
+  if (n <= 0) return false;
+  text[n] = 0;
+  return true;
+}
+
+bool kib_field(const char* text, const char* field, uint64_t* bytes) {
+  const size_t len = strlen(field);
+  for (const char* p = text; p;) {
+    if (strncmp(p, field, len) == 0 && p[len] == ':') {
+      p += len + 1;
+      while (*p == ' ' || *p == '\t') ++p;
+      if (*p < '0' || *p > '9') return false;
+      uint64_t n = 0;
+      while (*p >= '0' && *p <= '9') {
+        const unsigned digit = *p++ - '0';
+        if (n > (UINT64_MAX / 1024 - digit) / 10) return false;
+        n = n * 10 + digit;
+      }
+      *bytes = n * 1024;
+      return true;
+    }
+    p = strchr(p, '\n');
+    if (p) ++p;
+  }
+  return false;
+}
+
+uint64_t available_app_memory() {
+  if (!strstr(g_exe_path, ".app/") && !strstr(g_exe_path, ".appex/")) return 0;
+  // Approximate XNU's per-app headroom; this does not impose a Linux limit or
+  // implement jetsam policy. Keep the result conservative under host pressure.
+  constexpr uint64_t budget = 2ull << 30;
+  char text[4096];
+  uint64_t anon, swap, host;
+  if (!read_proc_text("/proc/self/status", text, sizeof text) ||
+      !kib_field(text, "RssAnon", &anon) || !kib_field(text, "VmSwap", &swap) ||
+      !read_proc_text("/proc/meminfo", text, sizeof text) ||
+      !kib_field(text, "MemAvailable", &host)) return 0;
+  if (anon >= budget || swap >= budget - anon) return 0;
+  const uint64_t headroom = budget - anon - swap;
+  return host < headroom ? host : headroom;
+}
 
 // Personas (usermanagerd registers them; others look them up). Kept in the shared arena so
 // every process sees the same set; no process is ever in a persona (PIDINFO/GET: ESRCH).
@@ -208,6 +259,9 @@ Sys persona_call(const uint64_t* a) {
 
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {
+    case B_memorystatus_available_memory:
+      *out = Sys::ok(available_app_memory());
+      return true;
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
