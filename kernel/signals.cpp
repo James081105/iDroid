@@ -483,8 +483,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   log_crash_messages();
 }
 
-// Apple implementation-defined system registers some cache code touches; emulated
-// here because the host CPU has none of them.
+// System registers with guest-visible semantics that the host cannot expose at EL0.
 bool emulate_sysreg(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
@@ -495,6 +494,11 @@ bool emulate_sysreg(ucontext_t* uc) {
   uint32_t rt = insn & 31;
   uint64_t value = 0;
   switch (reg) {
+    case 0xDF01:  // CNTPCT_EL0: Android may trap physical counter reads at EL0.
+      if (!read) return false;
+      // Same tick rate as the architectural CNTFRQ_EL0 visible to native reads.
+      asm volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
+      break;
     case 0xF78D:  // S3_6_C15_C1_5: SPRR/TPRO permission (JIT write protect): no-op
     case 0xDE85:  // S3_3_C13_C0_5: TPIDR2_EL0 (SME) when the host lacks it
       break;
