@@ -433,30 +433,39 @@ struct IfList {
     append(link);
   }
 
-  void address(uint16_t index, uint32_t flags, const sockaddr* addr, const sockaddr* mask) {
+  void address(uint16_t index, uint32_t flags, const sockaddr* addr, const sockaddr* mask,
+               const sockaddr_in* peer = nullptr) {
     constexpr int kInet6 = 30;
-    uint8_t raw[28]{}, raw_mask[28]{};
+    uint8_t raw[28]{}, raw_mask[28]{}, raw_peer[16]{};
     const auto family = addr->sa_family;
     const size_t len = family == AF_INET ? 16 : 28;
     const bool have_mask = mask && mask->sa_family == family;
-    const uint16_t msg_len = sizeof(Addr) + len * (have_mask ? 2 : 1);
+    const bool have_peer = family == AF_INET && peer;
+    const uint16_t msg_len = sizeof(Addr) + len * (1 + have_mask + have_peer);
     if (msg_len > sizeof bytes - size) return;
     raw[0] = raw_mask[0] = len;
     raw[1] = raw_mask[1] = family == AF_INET ? 2 : kInet6;
     if (family == AF_INET) {
       memcpy(raw + 4, &reinterpret_cast<const sockaddr_in*>(addr)->sin_addr, 4);
       if (have_mask) memcpy(raw_mask + 4, &reinterpret_cast<const sockaddr_in*>(mask)->sin_addr, 4);
+      if (have_peer) {
+        raw_peer[0] = sizeof raw_peer;
+        raw_peer[1] = 2;
+        memcpy(raw_peer + 4, &peer->sin_addr, 4);
+      }
     } else {
       auto* sin6 = reinterpret_cast<const sockaddr_in6*>(addr);
       memcpy(raw + 8, &sin6->sin6_addr, 16);
       if (sin6->sin6_scope_id) { uint32_t scope = index; memcpy(raw + 24, &scope, 4); }
       if (have_mask) memcpy(raw_mask + 8, &reinterpret_cast<const sockaddr_in6*>(mask)->sin6_addr, 16);
     }
-    Addr hdr{{msg_len, 5, 0x0c, have_mask ? 0x24u : 0x20u, flags, index, 0}, 0};
+    const uint32_t addrs = 0x20 | (have_mask ? 0x04 : 0) | (have_peer ? 0x80 : 0);
+    Addr hdr{{msg_len, 5, 0x0c, addrs, flags, index, 0}, 0};
     append(hdr);
     if (have_mask) { memcpy(bytes + size, raw_mask, len); size += len; }
     memcpy(bytes + size, raw, len);
     size += len;
+    if (have_peer) { memcpy(bytes + size, raw_peer, sizeof raw_peer); size += sizeof raw_peer; }
   }
 };
 
@@ -528,7 +537,7 @@ Sys route_iflist(const uint64_t* a, int family, int index) {
       loop.sin_family = mask.sin_family = AF_INET;
       loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       mask.sin_addr.s_addr = htonl(0xff000000);
-      list.address(1, flags, reinterpret_cast<sockaddr*>(&loop), reinterpret_cast<sockaddr*>(&mask));
+      list.address(1, flags, reinterpret_cast<sockaddr*>(&loop), reinterpret_cast<sockaddr*>(&mask), &loop);
     }
     if (accepts(30)) {
       sockaddr_in6 loop{}, mask{};
@@ -541,32 +550,48 @@ Sys route_iflist(const uint64_t* a, int family, int index) {
   if (!index || index == static_cast<int>(kInterfaceIndex)) {
     sockaddr_in source{};
     const bool routed = ipv4_route(&source);
-    const uint32_t flags = routed ? kUpRunning : 0;
-    list.link(kInterfaceIndex, flags, 6, 1500, "en0");
+    uint32_t flags = routed ? kUpRunning : 0;
+    ifaddrs* all = nullptr;
+    const ifaddrs* source_if = nullptr;
     if (routed) {
-      ifaddrs* all = nullptr;
-      bool found_source = false;
       if (getifaddrs(&all) == 0) {
-        const char* uplink = nullptr;
         for (auto* it = all; it; it = it->ifa_next) {
-          if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+          if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET ||
+              !it->ifa_netmask || it->ifa_netmask->sa_family != AF_INET) continue;
           if (reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr == source.sin_addr.s_addr) {
-            found_source = true;
-            uplink = it->ifa_name;
-            if (accepts(2)) list.address(kInterfaceIndex, flags, it->ifa_addr, it->ifa_netmask);
+            source_if = it;
             break;
           }
         }
-        if (uplink && accepts(30)) {
-          for (auto* it = all; it; it = it->ifa_next)
-            if (it->ifa_addr && it->ifa_addr->sa_family == AF_INET6 && !strcmp(uplink, it->ifa_name))
-              list.address(kInterfaceIndex, flags, it->ifa_addr, it->ifa_netmask);
-        }
-        freeifaddrs(all);
       }
-      if (!found_source && accepts(2))
-        list.address(kInterfaceIndex, flags, reinterpret_cast<sockaddr*>(&source), nullptr);
     }
+    sockaddr_in peer{};
+    if (source_if) {
+      if (source_if->ifa_flags & IFF_POINTOPOINT) {
+        if (source_if->ifa_dstaddr && source_if->ifa_dstaddr->sa_family == AF_INET) {
+          peer = *reinterpret_cast<const sockaddr_in*>(source_if->ifa_dstaddr);
+          flags |= 0x10;
+        }
+      } else {
+        peer.sin_family = AF_INET;
+        peer.sin_addr.s_addr = source.sin_addr.s_addr |
+            ~reinterpret_cast<const sockaddr_in*>(source_if->ifa_netmask)->sin_addr.s_addr;
+        flags |= 0x02;
+      }
+    }
+    list.link(kInterfaceIndex, flags, 6, 1500, "en0");
+    // XNU IPv4 rows carry a mask and a broadcast/peer. Some consumers read both
+    // unconditionally. Omit the address if the host does not expose a complete row.
+    if (source_if && accepts(2) && peer.sin_family == AF_INET)
+      list.address(kInterfaceIndex, flags, source_if->ifa_addr, source_if->ifa_netmask, &peer);
+    if (source_if && accepts(30)) {
+      for (auto* it = all; it; it = it->ifa_next)
+        if (it->ifa_addr && it->ifa_addr->sa_family == AF_INET6 &&
+            it->ifa_netmask && it->ifa_netmask->sa_family == AF_INET6 &&
+            !strcmp(source_if->ifa_name, it->ifa_name))
+          list.address(kInterfaceIndex, flags, it->ifa_addr, it->ifa_netmask);
+    }
+    if (all) freeifaddrs(all);
   }
 
   // Check actual page access through the host, not just that the addresses are

@@ -28,11 +28,14 @@ int main(void) {
     perror("getifaddrs");
     return 3;
   }
-  int loop4 = 0, loop6 = 0, uplink = 0;
+  int loop4 = 0, loop6 = 0, uplink = 0, complete_ipv4 = 1;
   unsigned count = 0;
   for (const struct ifaddrs* it = list; it; it = it->ifa_next) {
     ++count;
     if (!it->ifa_addr || !it->ifa_name) continue;
+    if (it->ifa_addr->sa_family == AF_INET && (!it->ifa_netmask || !it->ifa_dstaddr ||
+        it->ifa_netmask->sa_family != AF_INET || it->ifa_dstaddr->sa_family != AF_INET))
+      complete_ipv4 = 0;
     if (!strcmp(it->ifa_name, "en0") && it->ifa_addr->sa_family == AF_LINK) uplink = 1;
     if (strcmp(it->ifa_name, "lo0") || !(it->ifa_flags & IFF_LOOPBACK)) continue;
     if (it->ifa_addr->sa_family == AF_INET)
@@ -41,9 +44,9 @@ int main(void) {
       loop6 = IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6*)it->ifa_addr)->sin6_addr);
   }
   freeifaddrs(list);
-  printf("NET_RT_IFLIST bytes=%zu, getifaddrs rows=%u, lo0 IPv4=%d IPv6=%d, en0=%d\n",
-         needed, count, loop4, loop6, uplink);
-  if (!loop4 || !loop6 || !uplink) return 4;
+  printf("NET_RT_IFLIST bytes=%zu, getifaddrs rows=%u, lo0 IPv4=%d IPv6=%d, en0=%d, IPv4 fields=%d\n",
+         needed, count, loop4, loop6, uplink, complete_ipv4);
+  if (!loop4 || !loop6 || !uplink || !complete_ipv4) return 4;
   puts("done");
   return 0;
 }
